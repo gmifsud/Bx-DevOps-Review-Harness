@@ -2,7 +2,15 @@ import { expect, test, describe, vi } from 'vitest';
 import { ReviewOrchestrator } from './ReviewOrchestrator';
 import { IPullRequestProvider } from '../ports/IPullRequestProvider';
 import { IAIService } from '../ports/IAIService';
-import { FileDiff } from '../domain/types';
+import { FileDiff, ProviderId } from '../domain/types';
+
+function buildAiServiceMap(mock: IAIService): Map<ProviderId, IAIService> {
+    return new Map<ProviderId, IAIService>([
+        ['google', mock],
+        ['anthropic', mock],
+        ['openrouter', mock],
+    ]);
+}
 
 describe('ReviewOrchestrator', () => {
     test('chunks files and calls AI service', async () => {
@@ -18,7 +26,9 @@ describe('ReviewOrchestrator', () => {
             })
         } as unknown as IAIService;
 
-        const orchestrator = new ReviewOrchestrator(mockPrProvider, mockAiService);
+        const aiServiceProvider: Map<ProviderId, IAIService> = buildAiServiceMap(mockAiService);
+
+        const orchestrator = new ReviewOrchestrator(mockPrProvider, aiServiceProvider);
 
         const diffs: FileDiff[] = [
             { filePath: 'file1.ts', changeType: 'edit', patch: 'patch1' },
@@ -45,7 +55,9 @@ describe('ReviewOrchestrator', () => {
             reviewCodeDiff: vi.fn()
         } as unknown as IAIService;
 
-        const orchestrator = new ReviewOrchestrator(mockPrProvider, mockAiService);
+        const aiServiceProvider: Map<ProviderId, IAIService> = buildAiServiceMap(mockAiService);
+
+        const orchestrator = new ReviewOrchestrator(mockPrProvider, aiServiceProvider);
 
         const diffs: FileDiff[] = [
             { filePath: 'file1.ts', changeType: 'edit', patch: 'patch1', isDisregarded: true }

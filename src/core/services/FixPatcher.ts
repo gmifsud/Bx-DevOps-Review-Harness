@@ -62,7 +62,7 @@ export class FixPatcher {
         
         if (searchLines.length === 0) return null;
 
-        let matchIndices: number[] = [];
+        const matchIndices: number[] = [];
         
         for (let i = 0; i <= contentLines.length - searchLines.length; i++) {
             let matches = true;

@@ -1,13 +1,37 @@
-import * as azdev from "azure-devops-node-api";
-import * as GitApi from "azure-devops-node-api/GitApi";
-import { GitPullRequestSearchCriteria, PullRequestStatus, GitPush, ItemContentType, VersionControlChangeType } from "azure-devops-node-api/interfaces/GitInterfaces";
-import { IPullRequestProvider, FileCommitDetails } from "../../../core/ports/IPullRequestProvider";
-import { PullRequest, FileDiff } from "../../../core/domain/types";
-import { ConfigError, NetworkError } from "../../../core/domain/errors";
-import * as diff from "diff";
+import * as azdev from 'azure-devops-node-api';
+import * as GitApi from 'azure-devops-node-api/GitApi';
+import {
+  GitPullRequestSearchCriteria,
+  PullRequestStatus,
+  GitPush,
+  GitPullRequestCompletionOptions,
+  GitPullRequestMergeStrategy,
+} from 'azure-devops-node-api/interfaces/GitInterfaces';
+import { IPullRequestProvider, FileCommitDetails, ReviewerVote } from '../../../core/ports/IPullRequestProvider';
+import {
+  PullRequest,
+  FileDiff,
+  FileContentEnvelope,
+  CompletionOptions,
+  PolicyStatus,
+  PolicyResult,
+  PolicyEvaluationStatus,
+} from '../../../core/domain/types';
+import { ConfigError, NetworkError } from '../../../core/domain/errors';
+import * as diff from 'diff';
+
+const ADO_POLICY_STATUS: Record<number, PolicyEvaluationStatus> = {
+  0: 'queued',
+  1: 'running',
+  2: 'approved',
+  3: 'rejected',
+  4: 'notApplicable',
+  5: 'broken',
+};
 
 export class AzureDevOpsAdapter implements IPullRequestProvider {
   private gitApi: GitApi.IGitApi | null = null;
+  private connection: azdev.WebApi | null = null;
 
   constructor(
     private orgUrl: string,
@@ -16,124 +40,49 @@ export class AzureDevOpsAdapter implements IPullRequestProvider {
     private maxFilesPerReview?: number
   ) {}
 
+  private async getConnection(): Promise<azdev.WebApi> {
+    if (this.connection) return this.connection;
+    if (!this.orgUrl || !this.pat) {
+      throw new ConfigError('Missing AZURE_DEVOPS_ORG_URL or AZURE_DEVOPS_PAT.');
+    }
+    const authHandler = azdev.getPersonalAccessTokenHandler(this.pat);
+    this.connection = new azdev.WebApi(this.orgUrl, authHandler);
+    return this.connection;
+  }
+
   private async getApi(): Promise<GitApi.IGitApi> {
     if (this.gitApi) return this.gitApi;
-
-    if (!this.orgUrl || !this.pat) {
-      throw new ConfigError("Missing AZURE_DEVOPS_ORG_URL or AZURE_DEVOPS_PAT.");
-    }
-
     try {
-      const authHandler = azdev.getPersonalAccessTokenHandler(this.pat);
-      const connection = new azdev.WebApi(this.orgUrl, authHandler);
-      this.gitApi = await connection.getGitApi();
+      const conn = await this.getConnection();
+      this.gitApi = await conn.getGitApi();
       return this.gitApi;
     } catch (e: any) {
       throw new NetworkError(`Failed to connect to Azure DevOps: ${e.message}`);
     }
   }
 
-  async getFileContent(repoId: string, filePath: string, branchOrCommit: string): Promise<{ content: string; objectId: string; branchSha: string }> {
-    const gitApi = await this.getApi();
-
-    if (!this.project) {
-        throw new ConfigError("Missing AZURE_DEVOPS_PROJECT.");
-    }
-    
-    // Convert a branch name like "feature/auth" to an ADO version descriptor
-    const versionFullName = branchOrCommit.startsWith('refs/') ? branchOrCommit : `refs/heads/${branchOrCommit}`;
-    const versionName = versionFullName.replace('refs/heads/', '');
-    
-    const versionDescriptor = {
-        version: versionName,
-        versionType: 0 // 0 = Branch, 1 = Tag, 2 = Commit
-    };
-
-    try {
-        const branchRef = await gitApi.getRefs(repoId, this.project, versionName);
-        const branchSha = branchRef && branchRef.length > 0 ? branchRef[0].objectId! : '';
-
-        const item = await gitApi.getItem(
-            repoId,
-            filePath,
-            this.project,
-            undefined, // scopePath
-            undefined, // recursionLevel
-            true, // includeContentMetadata
-            undefined, // latestProcessedChange
-            undefined, // download
-            versionDescriptor as any,
-            true // includeContent
-        );
-        
-        return {
-          content: item?.content || "",
-          objectId: item?.objectId || "",
-          branchSha
-        };
-    } catch (error: any) {
-        console.error(`Failed to fetch ${filePath}:`, error);
-        throw new NetworkError(`Failed to fetch file content: ${error.message}`);
-    }
+  private ensureProject(): void {
+    if (!this.project) throw new ConfigError('Missing AZURE_DEVOPS_PROJECT.');
   }
 
-  async commitChanges(repoId: string, sourceBranch: string, expectedOldObjectId: string, changes: FileCommitDetails[], commitMessage: string): Promise<boolean> {
-    const gitApi = await this.getApi();
-    
-    if (!this.project) {
-        throw new ConfigError("Missing AZURE_DEVOPS_PROJECT.");
-    }
-
-    try {
-        // 2. Map our Domain changes to ADO's GitChange interface
-        const adoChanges = changes.map(c => ({
-            changeType: c.changeType === 'edit' ? 2 : c.changeType === 'add' ? 1 : 16, // 1: Add, 2: Edit, 16: Delete
-            item: { path: c.filePath },
-            newContent: c.changeType !== 'delete' ? { content: c.newContent, contentType: 0 } : undefined // 0 = RawText
-        }));
-
-        // 3. Construct the Push payload
-        const push: GitPush = {
-            refUpdates: [{
-                name: sourceBranch.startsWith('refs/') ? sourceBranch : `refs/heads/${sourceBranch}`,
-                oldObjectId: expectedOldObjectId
-            }],
-            commits: [{
-                comment: commitMessage,
-                changes: adoChanges
-            }]
-        };
-
-        // 4. Execute the push
-        await gitApi.createPush(push, repoId, this.project);
-        return true;
-    } catch (error: any) {
-        console.error("Failed to commit changes:", error);
-        throw new NetworkError(`Failed to commit changes: ${error.message}`);
-    }
-  }
+  /* ---------- Reads ---------- */
 
   async getActivePullRequests(): Promise<PullRequest[]> {
     const api = await this.getApi();
+    this.ensureProject();
 
-    if (!this.project) {
-      throw new ConfigError("Missing AZURE_DEVOPS_PROJECT.");
-    }
-
-    const searchCriteria: GitPullRequestSearchCriteria = {
-      status: PullRequestStatus.Active,
-    };
-
+    const searchCriteria: GitPullRequestSearchCriteria = { status: PullRequestStatus.Active };
     try {
       const pullRequests = await api.getPullRequestsByProject(this.project, searchCriteria);
-
-      return pullRequests.map(pr => ({
+      return pullRequests.map((pr) => ({
         id: pr.pullRequestId!,
-        title: pr.title || "Untitled",
-        author: pr.createdBy?.displayName || "Unknown",
-        time: pr.creationDate ? new Date(pr.creationDate).toLocaleString() : "Unknown",
-        repositoryId: pr.repository?.id || "Unknown",
-        sourceBranch: pr.sourceRefName || "Unknown",
+        title: pr.title || 'Untitled',
+        author: pr.createdBy?.displayName || 'Unknown',
+        time: pr.creationDate ? new Date(pr.creationDate).toLocaleString() : 'Unknown',
+        repositoryId: pr.repository?.id || 'Unknown',
+        sourceBranch: pr.sourceRefName || 'Unknown',
+        targetBranch: pr.targetRefName,
+        status: 'active',
       }));
     } catch (e: any) {
       throw new NetworkError(`Failed to fetch pull requests: ${e.message}`);
@@ -142,42 +91,32 @@ export class AzureDevOpsAdapter implements IPullRequestProvider {
 
   async getPullRequestDiffs(repositoryId: string, pullRequestId: number): Promise<FileDiff[]> {
     const api = await this.getApi();
-
-    if (!this.project) {
-      throw new ConfigError("Missing AZURE_DEVOPS_PROJECT.");
-    }
+    this.ensureProject();
 
     try {
       const pr = await api.getPullRequest(repositoryId, pullRequestId, this.project);
-
       const sourceCommit = pr.lastMergeSourceCommit?.commitId;
       const targetCommit = pr.lastMergeTargetCommit?.commitId;
-
-      if (!sourceCommit || !targetCommit) {
-        return [];
-      }
+      if (!sourceCommit || !targetCommit) return [];
 
       const diffsResponse = await api.getCommitDiffs(
         repositoryId,
         this.project,
-        undefined, // diffCommonCommit
-        100, // top
-        0, // skip
-        { version: targetCommit, versionType: 2 } as any, // baseVersionDescriptor
-        { version: sourceCommit, versionType: 2 } as any // targetVersionDescriptor
+        undefined,
+        1000,
+        0,
+        { version: targetCommit, versionType: 2 } as any,
+        { version: sourceCommit, versionType: 2 } as any
       );
-      
-      const fileChanges: FileDiff[] = [];
 
-      if (!diffsResponse || !diffsResponse.changes) {
-        return [];
-      }
+      if (!diffsResponse || !diffsResponse.changes) return [];
 
-      let changes = diffsResponse.changes.filter(c => !c.item?.isFolder);
+      let changes = diffsResponse.changes.filter((c) => !c.item?.isFolder);
       if (this.maxFilesPerReview !== undefined && this.maxFilesPerReview > 0) {
         changes = changes.slice(0, this.maxFilesPerReview);
       }
 
+      const fileChanges: FileDiff[] = [];
       for (const change of changes) {
         const filePath = change.item?.path;
         if (!filePath) continue;
@@ -185,23 +124,42 @@ export class AzureDevOpsAdapter implements IPullRequestProvider {
         let baseContent = '';
         let targetContent = '';
 
-        if (change.changeType !== 1) { // 1 is Add
-           try {
-             // simplified fetching
-             const baseItem = await api.getItem(repositoryId, filePath, this.project, undefined, undefined, true, undefined, undefined, { versionType: 0, version: targetCommit });
-             if (baseItem && baseItem.content) {
-               baseContent = baseItem.content;
-             }
-           } catch (e) { /* ignore fetching issues */ }
+        if (change.changeType !== 1) {
+          try {
+            const baseItem = await api.getItem(
+              repositoryId,
+              filePath,
+              this.project,
+              undefined,
+              undefined,
+              true,
+              undefined,
+              undefined,
+              { versionType: 2, version: targetCommit } as any
+            );
+            if (baseItem?.content) baseContent = baseItem.content;
+          } catch {
+            /* tolerated */
+          }
         }
 
-        if (change.changeType !== 2) { // 2 is Delete
-           try {
-             const targetItem = await api.getItem(repositoryId, filePath, this.project, undefined, undefined, true, undefined, undefined, { versionType: 0, version: sourceCommit });
-             if (targetItem && targetItem.content) {
-               targetContent = targetItem.content;
-             }
-           } catch (e) { /* ignore fetching issues */ }
+        if (change.changeType !== 2) {
+          try {
+            const targetItem = await api.getItem(
+              repositoryId,
+              filePath,
+              this.project,
+              undefined,
+              undefined,
+              true,
+              undefined,
+              undefined,
+              { versionType: 2, version: sourceCommit } as any
+            );
+            if (targetItem?.content) targetContent = targetItem.content;
+          } catch {
+            /* tolerated */
+          }
         }
 
         let changeTypeString = 'edit';
@@ -209,107 +167,203 @@ export class AzureDevOpsAdapter implements IPullRequestProvider {
         if (change.changeType === 2) changeTypeString = 'delete';
 
         const fileDiff = diff.structuredPatch(filePath, filePath, baseContent, targetContent, '', '');
-        fileChanges.push({
-           filePath,
-           changeType: changeTypeString,
-           patch: fileDiff,
-        });
+        fileChanges.push({ filePath, changeType: changeTypeString, patch: fileDiff });
       }
-
       return fileChanges;
     } catch (e: any) {
       throw new NetworkError(`Failed to fetch pull request diffs: ${e.message}`);
     }
   }
 
-  async setReviewerVote(repoId: string, prId: number, vote: number): Promise<boolean> {
+  async getFileContent(repoId: string, filePath: string, branchOrCommit: string): Promise<FileContentEnvelope> {
     const gitApi = await this.getApi();
-    if (!this.project) {
-        throw new ConfigError("Missing AZURE_DEVOPS_PROJECT.");
-    }
+    this.ensureProject();
+
+    const versionName = branchOrCommit.replace('refs/heads/', '');
+    const versionDescriptor = { version: versionName, versionType: 0 };
+
     try {
-        const authHandler = azdev.getPersonalAccessTokenHandler(this.pat);
-        const connection = new azdev.WebApi(this.orgUrl, authHandler);
-        const connData = await connection.connect();
-        const myId = connData.authenticatedUser?.id;
-        if (!myId) throw new Error("Could not determine authenticated user identity.");
-        
-        await gitApi.createPullRequestReviewer({ vote }, repoId, prId, myId, this.project);
-        return true;
+      const branchRef = await gitApi.getRefs(repoId, this.project, versionName);
+      const branchSha = branchRef && branchRef.length > 0 ? branchRef[0].objectId ?? '' : '';
+
+      const item = await gitApi.getItem(
+        repoId,
+        filePath,
+        this.project,
+        undefined,
+        undefined,
+        true,
+        undefined,
+        undefined,
+        versionDescriptor as any,
+        true
+      );
+
+      return {
+        filePath,
+        content: item?.content ?? '',
+        objectId: item?.objectId ?? '',
+        branchSha,
+      };
     } catch (error: any) {
-        console.error("Failed to set reviewer vote:", error);
-        throw new NetworkError(`Failed to set reviewer vote: ${error.message}`);
+      throw new NetworkError(`Failed to fetch file content for ${filePath}: ${error.message}`);
     }
   }
 
-  async completePullRequest(repoId: string, prId: number): Promise<boolean> {
-    const gitApi = await this.getApi();
-    if (!this.project) {
-        throw new ConfigError("Missing AZURE_DEVOPS_PROJECT.");
-    }
-    
-    try {
-        const currentPr = await gitApi.getPullRequest(repoId, prId, this.project);
-        const lastMergeSourceCommit = currentPr.lastMergeSourceCommit?.commitId;
-        if (!lastMergeSourceCommit) throw new Error("Could not determine lastMergeSourceCommit");
+  /* ---------- Writes ---------- */
 
-        const prToUpdate = {
-            status: 3, // PullRequestStatus.Completed
-            lastMergeSourceCommit: {
-                commitId: lastMergeSourceCommit
-            }
+  async commitChanges(
+    repoId: string,
+    sourceBranch: string,
+    expectedOldObjectId: string,
+    changes: FileCommitDetails[],
+    commitMessage: string
+  ): Promise<boolean> {
+    const gitApi = await this.getApi();
+    this.ensureProject();
+
+    try {
+      const adoChanges = changes.map((c) => ({
+        changeType: c.changeType === 'edit' ? 2 : c.changeType === 'add' ? 1 : 16,
+        item: { path: c.filePath },
+        newContent: c.changeType !== 'delete' ? { content: c.newContent, contentType: 0 } : undefined,
+      }));
+
+      const push: GitPush = {
+        refUpdates: [
+          {
+            name: sourceBranch.startsWith('refs/') ? sourceBranch : `refs/heads/${sourceBranch}`,
+            oldObjectId: expectedOldObjectId,
+          },
+        ],
+        commits: [{ comment: commitMessage, changes: adoChanges }],
+      };
+
+      await gitApi.createPush(push, repoId, this.project);
+      return true;
+    } catch (error: any) {
+      throw new NetworkError(`Failed to commit changes: ${error.message}`);
+    }
+  }
+
+  /* ---------- Voting / Policies / Completion ---------- */
+
+  async setReviewerVote(repoId: string, prId: number, vote: ReviewerVote): Promise<boolean> {
+    const gitApi = await this.getApi();
+    this.ensureProject();
+    try {
+      const conn = await this.getConnection();
+      const connData = await conn.connect();
+      const myId = connData.authenticatedUser?.id;
+      if (!myId) throw new Error('Could not determine authenticated user identity.');
+      await gitApi.createPullRequestReviewer({ vote }, repoId, prId, myId, this.project);
+      return true;
+    } catch (error: any) {
+      throw new NetworkError(`Failed to set reviewer vote: ${error.message}`);
+    }
+  }
+
+  async getPullRequestPolicyStatus(repoId: string, prId: number): Promise<PolicyStatus> {
+    const gitApi = await this.getApi();
+    this.ensureProject();
+    try {
+      const pr = await gitApi.getPullRequest(repoId, prId, this.project);
+      const artifactId = pr.artifactId;
+      const hasMergeConflicts = pr.mergeStatus === 2 /* Conflicts */;
+
+      if (!artifactId) {
+        return {
+          prId,
+          overallStatus: 'passing',
+          hasMergeConflicts,
+          results: [],
         };
-        await gitApi.updatePullRequest(prToUpdate, repoId, prId, this.project);
-        return true;
+      }
+
+      const conn = await this.getConnection();
+      const policyApi = await conn.getPolicyApi();
+      const evaluations = await policyApi.getPolicyEvaluations(this.project, artifactId);
+
+      const results: PolicyResult[] = evaluations.map((evalRecord) => {
+        const statusValue = evalRecord.status as number | undefined;
+        const status: PolicyEvaluationStatus =
+          statusValue !== undefined && ADO_POLICY_STATUS[statusValue] ? ADO_POLICY_STATUS[statusValue] : 'notApplicable';
+        return {
+          policyName: evalRecord.configuration?.type?.displayName ?? 'Unknown policy',
+          status,
+          isBlocking: Boolean(evalRecord.configuration?.isBlocking),
+          message: undefined,
+        };
+      });
+
+      let overallStatus: PolicyStatus['overallStatus'] = 'passing';
+      for (const r of results) {
+        if (!r.isBlocking) continue;
+        if (r.status === 'rejected' || r.status === 'broken') {
+          overallStatus = 'failing';
+          break;
+        }
+        if (r.status === 'queued' || r.status === 'running') {
+          overallStatus = 'pending';
+        }
+      }
+
+      return { prId, overallStatus, hasMergeConflicts, results };
     } catch (error: any) {
-        console.error("Failed to complete PR:", error);
-        throw new NetworkError(`Failed to complete PR: ${error.message}`);
+      throw new NetworkError(`Failed to fetch policies: ${error.message}`);
     }
   }
 
-  async getPullRequestPolicyStatus(repoId: string, prId: number): Promise<{ isPassing: boolean; policies: string[]; }> {
+  async completePullRequest(repoId: string, prId: number, options: CompletionOptions): Promise<PullRequest> {
     const gitApi = await this.getApi();
-    if (!this.project) {
-        throw new ConfigError("Missing AZURE_DEVOPS_PROJECT.");
-    }
-    
+    this.ensureProject();
+
     try {
-        const pr = await gitApi.getPullRequest(repoId, prId, this.project);
-        const artifactId = pr.artifactId;
-        if (!artifactId) throw new Error("Could not retrieve PR artifactId.");
+      const currentPr = await gitApi.getPullRequest(repoId, prId, this.project);
+      const lastMergeSourceCommit = currentPr.lastMergeSourceCommit?.commitId;
+      if (!lastMergeSourceCommit) throw new Error('Could not determine lastMergeSourceCommit.');
 
-        const authHandler = azdev.getPersonalAccessTokenHandler(this.pat);
-        const connection = new azdev.WebApi(this.orgUrl, authHandler);
-        const policyApi = await connection.getPolicyApi();
+      const completionOptions: GitPullRequestCompletionOptions = {
+        mergeStrategy: this.mapMergeStrategy(options.mergeStrategy),
+        deleteSourceBranch: options.deleteSourceBranch,
+        mergeCommitMessage: options.mergeCommitMessage,
+        transitionWorkItems: options.transitionWorkItems ?? false,
+      };
 
-        const evaluations = await policyApi.getPolicyEvaluations(this.project, artifactId);
+      const prToUpdate: any = {
+        status: PullRequestStatus.Completed,
+        lastMergeSourceCommit: { commitId: lastMergeSourceCommit },
+        completionOptions,
+      };
 
-        let isPassing = true;
-        const policies: string[] = [];
+      const updated = await gitApi.updatePullRequest(prToUpdate, repoId, prId, this.project);
 
-        for (const evalRecord of evaluations) {
-             const statusValue = evalRecord.status;
-             // 2 = Approved, 4 = NotApplicable
-             if (evalRecord.configuration?.isBlocking) {
-                 if (statusValue !== 2 && statusValue !== 4) {
-                     isPassing = false;
-                 }
-             }
-             let statusString = "Unknown";
-             if (statusValue === 0) statusString = "Queued";
-             if (statusValue === 1) statusString = "Running";
-             if (statusValue === 2) statusString = "Approved";
-             if (statusValue === 3) statusString = "Rejected";
-             if (statusValue === 4) statusString = "NotApplicable";
-             if (statusValue === 5) statusString = "Broken";
-
-             policies.push(`${evalRecord.configuration?.type?.displayName || "Unknown"}: ${statusString}`);
-        }
-
-        return { isPassing, policies };
+      return {
+        id: updated.pullRequestId!,
+        title: updated.title || currentPr.title || 'Untitled',
+        author: updated.createdBy?.displayName ?? currentPr.createdBy?.displayName ?? 'Unknown',
+        time: updated.closedDate ? new Date(updated.closedDate).toLocaleString() : 'Unknown',
+        repositoryId: updated.repository?.id ?? currentPr.repository?.id ?? repoId,
+        sourceBranch: updated.sourceRefName ?? currentPr.sourceRefName ?? '',
+        targetBranch: updated.targetRefName ?? currentPr.targetRefName,
+        status: 'completed',
+      };
     } catch (error: any) {
-        console.error("Failed to fetch policies:", error);
-        throw new NetworkError(`Failed to fetch policies: ${error.message}`);
+      throw new NetworkError(`Failed to complete PR: ${error.message}`);
+    }
+  }
+
+  private mapMergeStrategy(strategy: CompletionOptions['mergeStrategy']): GitPullRequestMergeStrategy {
+    switch (strategy) {
+      case 'squash':
+        return GitPullRequestMergeStrategy.Squash;
+      case 'rebase':
+        return GitPullRequestMergeStrategy.Rebase;
+      case 'rebaseMerge':
+        return GitPullRequestMergeStrategy.RebaseMerge;
+      case 'noFastForward':
+      default:
+        return GitPullRequestMergeStrategy.NoFastForward;
     }
   }
 }

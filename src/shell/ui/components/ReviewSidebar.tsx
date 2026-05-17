@@ -47,11 +47,21 @@ export function ReviewSidebar({
       }`}
     >
       <div className="text-[14px] font-semibold mb-4 flex items-center justify-between">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
            <span className="tracking-tight text-[11px]">AI Review</span>
-           <span className="bg-primary text-primary-foreground text-[10px] px-1.5 py-0.5 rounded-md font-mono font-bold leading-none flex items-center h-[18px]">
-             Gemini 2.5 Pro
-           </span>
+           {aiReview?.provider && aiReview?.model ? (
+             <span
+               className="bg-primary text-primary-foreground text-[10px] px-1.5 py-0.5 rounded-md font-mono font-bold leading-none flex items-center h-[18px]"
+               title={aiReview.routingReason ?? ''}
+             >
+               {aiReview.provider}/{aiReview.model}
+               {aiReview.tier ? ` · ${aiReview.tier}` : ''}
+             </span>
+           ) : (
+             <span className="bg-muted text-muted-foreground text-[10px] px-1.5 py-0.5 rounded-md font-mono font-bold leading-none flex items-center h-[18px]">
+               Auto Routing
+             </span>
+           )}
         </div>
       </div>
 
@@ -162,6 +172,7 @@ export function ReviewSidebar({
            <MergePanel
               repoId={activePR.repositoryId}
               prId={activePR.id}
+              prTitle={activePR.title}
               hasPendingFixes={pendingFixes.length > 0}
               onCompleteMerge={() => {
                   alert("Pull Request Successfully Completed!");
