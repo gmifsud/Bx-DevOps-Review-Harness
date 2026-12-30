@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { bx } from "../bxApi";
 import { PolicyStatus, MergeStrategy } from "../../../core/domain/types";
 
 interface MergePanelProps {
@@ -24,7 +25,7 @@ export function MergePanel({ repoId, prId, prTitle, hasPendingFixes, onCompleteM
     const fetchPolicies = async () => {
       setLoadingPolicies(true);
       try {
-        const result = await (window as any).electronAPI.getPrPolicies(repoId, prId);
+        const result = await bx().getPrPolicies(repoId, prId);
         if (active) setPolicyStatus(result);
       } catch (err: any) {
         console.error("Failed to load policies", err);
@@ -50,7 +51,7 @@ export function MergePanel({ repoId, prId, prTitle, hasPendingFixes, onCompleteM
     setSubmitting(true);
     setMergeError(null);
     try {
-      await (window as any).electronAPI.completePr(
+      await bx().completePr(
         repoId,
         prId,
         prTitle,

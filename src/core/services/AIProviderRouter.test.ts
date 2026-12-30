@@ -43,14 +43,16 @@ describe('AIProviderRouter', () => {
     expect(decision.provider).toBe(DEFAULT_POLICY.models.HIGH.provider);
   });
 
-  test('Falls back when requested provider is not enabled', () => {
-    const policy: ProviderPolicy = {
-      ...DEFAULT_POLICY,
-      enabledProviders: ['openrouter'],
-    };
-    const decision = route(makeScore('HIGH'), policy);
-    expect(decision.provider).toBe('openrouter');
-    expect(decision.routingReason).toMatch(/unavailable|fell back/);
+  test('Refuses instead of switching when the tier provider is not enabled', () => {
+    const policy: ProviderPolicy = { ...DEFAULT_POLICY, enabledProviders: ['google'] };
+    expect(() => route(makeScore('HIGH'), policy)).toThrow(/anthropic\/.*not set up/);
+  });
+
+  test('Refuses instead of switching when the pinned provider is not enabled', () => {
+    const policy: ProviderPolicy = { ...DEFAULT_POLICY, enabledProviders: ['google'] };
+    expect(() =>
+      route(makeScore('LOW'), policy, { pin: { provider: 'openrouter', model: 'some/model' } })
+    ).toThrow(/openrouter\/some\/model.*not set up/);
   });
 
   test('Throws if no provider is enabled', () => {

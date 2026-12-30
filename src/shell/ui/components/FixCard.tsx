@@ -1,4 +1,6 @@
 import { useState, useEffect } from "react";
+import { PULL_REQUEST_WRITES_ENABLED } from "../../ipc/bxApi";
+import { bx } from "../bxApi";
 import { SuggestedFix } from "../../../core/domain/types";
 
 interface FixCardProps {
@@ -19,7 +21,7 @@ export function FixCard({ repoId, sourceBranch, fix, applyingFix, onApplyFix, on
     let active = true;
     const computeDryRun = async () => {
       try {
-        const info = await (window as any).electronAPI.dryRunFix(repoId, sourceBranch, fix.filePath, fix.searchBlock, editedReplaceBlock);
+        const info = await bx().dryRunFix(repoId, sourceBranch, fix.filePath, fix.searchBlock, editedReplaceBlock);
         if (active) setConfidenceInfo(info);
       } catch (err) {
         console.error("Dry run failed", err);
@@ -97,6 +99,7 @@ export function FixCard({ repoId, sourceBranch, fix, applyingFix, onApplyFix, on
         )}
       </div>
 
+      {PULL_REQUEST_WRITES_ENABLED && (
       <button
         onClick={handleApplyClick}
         disabled={applyingFix || fix.status === "APPLIED" || confidenceInfo?.tier === "T3_Reject"}
@@ -110,6 +113,7 @@ export function FixCard({ repoId, sourceBranch, fix, applyingFix, onApplyFix, on
       >
         {fix.status === "APPLIED" ? "Applied" : applyingFix ? "Applying..." : "Apply Fix"}
       </button>
+      )}
     </div>
   );
 }

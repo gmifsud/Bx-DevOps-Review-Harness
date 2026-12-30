@@ -30,7 +30,8 @@ export interface FileContentEnvelope {
   branchSha: string;
 }
 
-export type ProviderId = 'google' | 'anthropic' | 'openrouter';
+export const PROVIDER_IDS = ['anthropic', 'google', 'openrouter', 'openai-compatible'] as const;
+export type ProviderId = (typeof PROVIDER_IDS)[number];
 export type ProviderTier = 'LOW' | 'MEDIUM' | 'HIGH';
 
 export interface ComplexityScore {

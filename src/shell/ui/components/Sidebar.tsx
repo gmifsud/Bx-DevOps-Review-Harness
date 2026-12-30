@@ -1,5 +1,8 @@
 import { Search, AlertTriangle, ThumbsUp, ThumbsDown, Settings, PanelRight, PanelLeft } from "lucide-react";
 import { PullRequest } from "../../../core/domain/types";
+import { SettingsView } from "../../../core/domain/settings";
+import { PULL_REQUEST_WRITES_ENABLED } from "../../ipc/bxApi";
+import { ProjectSwitcher } from "./ProjectSwitcher";
 
 export interface SidebarProps {
   sidebarWidth: number;
@@ -13,6 +16,8 @@ export interface SidebarProps {
   prStatuses: Record<number, "approved" | "rejected">;
   setPrStatuses: (updater: (prev: Record<number, "approved" | "rejected">) => Record<number, "approved" | "rejected">) => void;
   setShowConfig: (show: boolean) => void;
+  settings: SettingsView | null;
+  onSettings: (settings: SettingsView) => void;
 }
 
 export function Sidebar({
@@ -27,6 +32,8 @@ export function Sidebar({
   prStatuses,
   setPrStatuses,
   setShowConfig,
+  settings,
+  onSettings,
 }: SidebarProps) {
   return (
     <div
@@ -47,6 +54,8 @@ export function Sidebar({
           {sidebarDock === "left" ? <PanelRight className="w-3.5 h-3.5" /> : <PanelLeft className="w-3.5 h-3.5" />}
         </button>
       </div>
+
+      <ProjectSwitcher settings={settings} onSettings={onSettings} />
 
       <div className="p-3 border-b border-border">
         <div className="relative">
@@ -122,7 +131,7 @@ export function Sidebar({
                 </div>
               </div>
 
-              {activePR?.id === pr.id && (
+              {PULL_REQUEST_WRITES_ENABLED && activePR?.id === pr.id && (
                 <div className="flex border-t border-border w-full bg-card">
                   <button
                     onClick={(e) => {
@@ -160,7 +169,7 @@ export function Sidebar({
               )}
             </div>
           ))}
-        {!loadingPrs && !error && prs.length === 0 && (
+        {!loadingPrs && !error && settings?.project && prs.length === 0 && (
           <div className="p-4 text-center text-muted-foreground text-[11px]">No active pull requests found.</div>
         )}
       </div>
@@ -170,7 +179,7 @@ export function Sidebar({
         onClick={() => setShowConfig(true)}
       >
         <Settings className="w-4 h-4 transition-colors" />
-        <span className="text-[12px] transition-colors">Config</span>
+        <span className="text-[12px] transition-colors">Settings</span>
       </div>
     </div>
   );

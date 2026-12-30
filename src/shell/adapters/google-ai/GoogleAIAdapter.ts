@@ -1,10 +1,10 @@
 import { IAIService } from '../../../core/ports/IAIService';
 import { AIReview } from '../../../core/domain/types';
+import { TestMessageResult } from '../../../core/domain/settings';
+import { TEST_MESSAGE } from '../testMessage';
 import { ConfigError, NetworkError } from '../../../core/domain/errors';
 import { validateAIReviewPayload } from '../../../core/services/validateAIReviewPayload';
 import { GoogleGenAI, Type, Schema } from '@google/genai';
-
-const DEFAULT_MODEL = 'gemini-2.5-pro';
 
 const reviewSchema: Schema = {
   type: Type.OBJECT,
@@ -43,13 +43,13 @@ CRITICAL RULES FOR REMEDIATION:
 export class GoogleAIAdapter implements IAIService {
   private ai: GoogleGenAI;
 
-  constructor(apiKey: string, private defaultModel: string = DEFAULT_MODEL) {
-    if (!apiKey) throw new ConfigError('Missing GEMINI_API_KEY.');
+  constructor(apiKey: string) {
+    if (!apiKey) throw new ConfigError('Add your Google AI key in Settings.');
     this.ai = new GoogleGenAI({ apiKey });
   }
 
   async reviewCodeDiff(diffText: string, model?: string): Promise<AIReview> {
-    const chosenModel = model ?? this.defaultModel;
+    if (!model) throw new ConfigError('Choose a model in Settings.');
     let errorContext = '';
 
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -57,7 +57,7 @@ export class GoogleAIAdapter implements IAIService {
         const prompt = `${BASE_PROMPT}${errorContext ? `\n\nPrevious attempt failed validation: ${errorContext}. Re-emit a valid object.` : ''}\n\nContext Payload:\n${diffText}`;
 
         const response = await this.ai.models.generateContent({
-          model: chosenModel,
+          model,
           contents: prompt,
           config: {
             responseMimeType: 'application/json',
@@ -66,6 +66,7 @@ export class GoogleAIAdapter implements IAIService {
           },
         });
 
+        if (response.candidates?.[0]?.finishReason === 'MAX_TOKENS') throw new Error('the answer was cut off');
         if (!response.text) throw new Error('No response text from Gemini.');
 
         const parsed = JSON.parse(response.text);
@@ -76,7 +77,7 @@ export class GoogleAIAdapter implements IAIService {
         return {
           ...base,
           provider: 'google',
-          model: chosenModel,
+          model,
           promptTokens: usage.promptTokenCount,
           completionTokens: usage.candidatesTokenCount,
         };
@@ -89,5 +90,27 @@ export class GoogleAIAdapter implements IAIService {
     }
 
     throw new NetworkError('Failed to generate Gemini review after retry.');
+  }
+
+  async sendTestMessage(model: string): Promise<TestMessageResult> {
+    try {
+      const response = await this.ai.models.generateContent({ model, contents: TEST_MESSAGE });
+      if (!response.text) throw new Error('no answer came back');
+      return { reply: response.text, servedBy: response.modelVersion ?? model };
+    } catch (e: any) {
+      throw new NetworkError(`Google AI request failed: ${e.message}`);
+    }
+  }
+
+  async listModels(): Promise<string[]> {
+    try {
+      const ids: string[] = [];
+      for await (const model of await this.ai.models.list()) {
+        if (model.name && model.supportedActions?.includes('generateContent')) ids.push(model.name.replace(/^models\//, ''));
+      }
+      return ids.sort();
+    } catch (e: any) {
+      throw new NetworkError(`Failed to read the Google AI models: ${e.message}`);
+    }
   }
 }

@@ -1,5 +1,8 @@
 import { useState } from "react";
 import { PullRequest, FileDiff, AIReview, SuggestedFix } from "../../../core/domain/types";
+import { SettingsView } from "../../../core/domain/settings";
+import { PULL_REQUEST_WRITES_ENABLED } from "../../ipc/bxApi";
+import { bx, errorText } from "../bxApi";
 import { FixCard } from "./FixCard";
 import { MergePanel } from "./MergePanel";
 
@@ -14,6 +17,10 @@ export interface ReviewSidebarProps {
   handleApplyFix: (filePath: string, searchBlock: string, replaceBlock: string, commitMessage: string) => void;
   handleBulkApply?: (fixes: SuggestedFix[]) => void;
   handleUpdateFix?: (updatedFix: SuggestedFix) => void;
+  actionError: string | null;
+  settings: SettingsView | null;
+  onSettings: (settings: SettingsView) => void;
+  openSettings: () => void;
 }
 
 export function ReviewSidebar({
@@ -27,8 +34,31 @@ export function ReviewSidebar({
   handleApplyFix,
   handleBulkApply,
   handleUpdateFix,
+  actionError,
+  settings,
+  onSettings,
+  openSettings,
 }: ReviewSidebarProps) {
   const [provenanceOpen, setProvenanceOpen] = useState(false);
+  const [askToAllow, setAskToAllow] = useState(false);
+  const [allowError, setAllowError] = useState<string | null>(null);
+  const model = settings?.model ?? null;
+
+  const startReview = () => {
+    if (!model) openSettings();
+    else if (!settings?.reviewsAllowed) setAskToAllow(true);
+    else handleGenerateReview();
+  };
+
+  const allowAndReview = async () => {
+    try {
+      onSettings(await bx().allowReviews());
+      setAskToAllow(false);
+      handleGenerateReview();
+    } catch (err) {
+      setAllowError(errorText(err));
+    }
+  };
 
   // Group fixes by file path
   const fixesByFile = aiReview?.suggestedFixes?.reduce((acc, fix) => {
@@ -59,7 +89,7 @@ export function ReviewSidebar({
              </span>
            ) : (
              <span className="bg-muted text-muted-foreground text-[10px] px-1.5 py-0.5 rounded-md font-mono font-bold leading-none flex items-center h-[18px]">
-               Auto Routing
+               {model ? model.model : "No model chosen"}
              </span>
            )}
         </div>
@@ -88,7 +118,7 @@ export function ReviewSidebar({
 
         {aiReview && !generatingReview && (
           <div className="flex flex-col gap-4">
-            {filePaths.length > 0 && (
+            {PULL_REQUEST_WRITES_ENABLED && filePaths.length > 0 && (
               <div className="flex justify-between items-center bg-background border border-border p-2 rounded-md">
                  <span className="text-[11px] font-mono text-foreground font-semibold">
                    {pendingFixes.length} Pending Fixes
@@ -153,22 +183,51 @@ export function ReviewSidebar({
               Ready for Review
             </div>
             <div className="text-[13px] leading-[1.4] mb-3 text-foreground">
-              Click below to generate an AI review using Gemini 2.5 Pro.
+              {model
+                ? `Click below for a review by ${model.model} (${settings?.reviewDestination}).`
+                : "Choose a model in Settings to review this pull request."}
             </div>
           </div>
         )}
       </div>
 
       <div className="mt-auto pt-4 border-t border-border mt-4 flex flex-col gap-4">
+        {actionError && (
+          <div role="alert" className="border border-destructive rounded-md p-3 text-[12px] break-words">
+            {actionError}
+          </div>
+        )}
+        {askToAllow && model && (
+          <div className="border border-primary rounded-md p-3 text-[12px] flex flex-col gap-3">
+            <span>
+              This sends code from <b>{settings?.project}</b> to <b>{settings?.reviewDestination}</b>. Bx remembers your
+              answer for this project and provider.
+            </span>
+            {allowError && <span role="alert">{allowError}</span>}
+            <div className="flex gap-2">
+              <button onClick={allowAndReview} className="bg-primary text-primary-foreground rounded-sm px-3 py-1 font-semibold">
+                Allow and review
+              </button>
+              <button onClick={() => setAskToAllow(false)} className="border border-border rounded-sm px-3 py-1">
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+        {!PULL_REQUEST_WRITES_ENABLED && (
+          <div className="text-[11px] text-muted-foreground">
+            Voting, applying fixes and merging are turned off in this version.
+          </div>
+        )}
         <button
-          onClick={handleGenerateReview}
+          onClick={startReview}
           className="w-full bg-primary hover:bg-primary text-primary-foreground hover:text-foreground border border-accent hover:border-border py-2.5 px-4 rounded-md font-semibold text-[13px] transition-colors text-center disabled:opacity-50 disabled:bg-card disabled:text-muted-foreground disabled:border-border"
           disabled={!activePR || diffs.length === 0 || generatingReview}
         >
-          {generatingReview ? "Reviewing..." : "Submit AI Review"}
+          {generatingReview ? "Reviewing..." : model ? "Submit AI Review" : "Choose a model"}
         </button>
 
-        {activePR && aiReview && !generatingReview && (
+        {PULL_REQUEST_WRITES_ENABLED && activePR && aiReview && !generatingReview && (
            <MergePanel
               repoId={activePR.repositoryId}
               prId={activePR.id}

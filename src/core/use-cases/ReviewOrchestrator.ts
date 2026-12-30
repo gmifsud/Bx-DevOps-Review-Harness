@@ -120,7 +120,7 @@ export class ReviewOrchestrator {
             cache.set(diff.filePath, fullFileContent);
           }
         } catch (e) {
-          console.error(`Could not fetch full file context for ${diff.filePath}`, e);
+          console.error(`Could not fetch full file context for ${diff.filePath}: ${e instanceof Error ? e.message : 'unknown error'}`);
         }
       }
       prompt += `--- BEGIN FILE: ${diff.filePath} ---\n`;

@@ -3,22 +3,30 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { THEMES, AppTheme } from "./themes";
 import { PullRequest, FileDiff, AIReview } from "../../core/domain/types";
 import { Sidebar } from "./components/Sidebar";
 import { DiffViewer } from "./components/DiffViewer";
 import { ReviewSidebar } from "./components/ReviewSidebar";
 import { ConfigModal } from "./components/ConfigModal";
+import { SettingsView } from "../../core/domain/settings";
+import { bx, errorText } from "./bxApi";
 
 export default function App() {
   const [prs, setPrs] = useState<PullRequest[]>([]);
   const [activePR, setActivePR] = useState<PullRequest | null>(null);
+  const activePRRef = useRef<PullRequest | null>(null);
+  useEffect(() => {
+    activePRRef.current = activePR;
+  }, [activePR]);
   const [diffs, setDiffs] = useState<FileDiff[]>([]);
   const [loadingPrs, setLoadingPrs] = useState(false);
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showConfig, setShowConfig] = useState(false);
+  const [settings, setSettings] = useState<SettingsView | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [currentTheme, setCurrentTheme] = useState<AppTheme>(THEMES[0]);
   const [aiReview, setAiReview] = useState<AIReview | null>(null);
   const [generatingReview, setGeneratingReview] = useState(false);
@@ -46,14 +54,12 @@ export default function App() {
     if (!activePR || filteredDiffs.length === 0) return;
     try {
       setGeneratingReview(true);
-      if (!(window as any).electronAPI) {
-         throw new Error("Electron API not found.");
-      }
+      setActionError(null);
       const diffsForAI = filteredDiffs.map(d => ({ ...d, isDisregarded: disregardedFiles.has(d.filePath) }));
-      const review = await (window as any).electronAPI.generateAIReview(activePR.repositoryId, activePR.sourceBranch, diffsForAI);
-      setAiReview(review);
+      const review = await bx().generateAIReview(activePR.repositoryId, activePR.sourceBranch, diffsForAI);
+      if (activePRRef.current === activePR) setAiReview(review);
     } catch (err: any) {
-      console.error("AI Review error:", err);
+      setActionError(errorText(err));
     } finally {
       setGeneratingReview(false);
     }
@@ -63,10 +69,7 @@ export default function App() {
     if (!activePR) return;
     try {
       setApplyingFix(true);
-      if (!(window as any).electronAPI) {
-         throw new Error("Electron API not found.");
-      }
-      await (window as any).electronAPI.applyFix(activePR.repositoryId, activePR.sourceBranch, filePath, searchBlock, replaceBlock, commitMessage);
+      await bx().applyFix(activePR.repositoryId, activePR.sourceBranch, filePath, searchBlock, replaceBlock, commitMessage);
       
       setAiReview((prev) => {
           if (!prev) return prev;
@@ -81,7 +84,7 @@ export default function App() {
           };
       });
     } catch (err: any) {
-      console.error("Apply Fix error:", err);
+      setActionError(errorText(err));
     } finally {
       setApplyingFix(false);
     }
@@ -106,10 +109,7 @@ export default function App() {
     if (!activePR || fixes.length === 0) return;
     try {
       setApplyingFix(true);
-      if (!(window as any).electronAPI) {
-         throw new Error("Electron API not found.");
-      }
-      await (window as any).electronAPI.applyFixBatch(activePR.repositoryId, activePR.sourceBranch, fixes);
+      await bx().applyFixBatch(activePR.repositoryId, activePR.sourceBranch, fixes);
       
       setAiReview((prev) => {
           if (!prev) return prev;
@@ -124,7 +124,7 @@ export default function App() {
           };
       });
     } catch (err: any) {
-      console.error("Bulk Apply Fix error:", err);
+      setActionError(errorText(err));
     } finally {
       setApplyingFix(false);
     }
@@ -182,42 +182,68 @@ export default function App() {
   }, [currentTheme]);
 
   useEffect(() => {
+    Promise.resolve()
+      .then(() => bx().getSettings())
+      .then((loaded) => {
+        setSettings(loaded);
+        if (!loaded.savedSecrets.azureDevOpsToken) setShowConfig(true);
+      })
+      .catch((err) => setError(errorText(err)));
+  }, []);
+
+  const connectionRevision = settings?.connectionRevision;
+  const project = settings?.project ?? "";
+  const signedIn = settings?.savedSecrets.azureDevOpsToken ?? false;
+
+  // An answer for a project or pull request that is no longer selected is dropped.
+  useEffect(() => {
+    let current = true;
     async function loadPrs() {
+      setPrs([]);
+      setActivePR(null);
+      setError(null);
+      if (!project || !signedIn) return;
+      setLoadingPrs(true);
       try {
-        setLoadingPrs(true);
-        setError(null);
-        if (!(window as any).electronAPI) {
-          throw new Error("Electron API not found. Please run this app in the Electron environment.");
-        }
-        const activePrs = await (window as any).electronAPI.getPullRequests();
-        setPrs(activePrs || []);
-        if (activePrs?.length > 0) setActivePR(activePrs[0]);
-      } catch (err: any) {
-        setError(typeof err === "string" ? err : err.message || "Failed to fetch PRs");
+        const activePrs = await bx().getPullRequests();
+        if (!current) return;
+        setPrs(activePrs);
+        setActivePR(activePrs[0] ?? null);
+      } catch (err) {
+        if (current) setError(errorText(err));
       } finally {
-        setLoadingPrs(false);
+        if (current) setLoadingPrs(false);
       }
     }
     loadPrs();
-  }, []);
+    return () => {
+      current = false;
+      setLoadingPrs(false);
+    };
+  }, [connectionRevision, project, signedIn]);
 
   useEffect(() => {
+    let current = true;
     async function loadDiff() {
+      setDiffs([]);
+      setAiReview(null);
+      setActionError(null);
       if (!activePR) return;
+      setLoadingDiff(true);
       try {
-        setLoadingDiff(true);
-        if (!(window as any).electronAPI) {
-           throw new Error("Electron API not found.");
-        }
-        const fileChanges = await (window as any).electronAPI.getDiffs(activePR.repositoryId, activePR.id);
-        setDiffs(fileChanges || []);
-      } catch (err: any) {
-        console.error("Diff error:", err);
+        const fileChanges = await bx().getDiffs(activePR.repositoryId, activePR.id);
+        if (current) setDiffs(fileChanges);
+      } catch (err) {
+        if (current) setActionError(errorText(err));
       } finally {
-        setLoadingDiff(false);
+        if (current) setLoadingDiff(false);
       }
     }
     loadDiff();
+    return () => {
+      current = false;
+      setLoadingDiff(false);
+    };
   }, [activePR]);
 
   return (
@@ -234,6 +260,8 @@ export default function App() {
         prStatuses={prStatuses}
         setPrStatuses={setPrStatuses}
         setShowConfig={setShowConfig}
+        settings={settings}
+        onSettings={setSettings}
       />
 
       <div
@@ -274,6 +302,10 @@ export default function App() {
         handleApplyFix={handleApplyFix}
         handleBulkApply={handleBulkApply}
         handleUpdateFix={handleUpdateFix}
+        actionError={actionError}
+        settings={settings}
+        onSettings={setSettings}
+        openSettings={() => setShowConfig(true)}
       />
 
       <ConfigModal
@@ -281,6 +313,8 @@ export default function App() {
         setShowConfig={setShowConfig}
         currentTheme={currentTheme}
         setCurrentTheme={setCurrentTheme}
+        settings={settings}
+        onSettings={setSettings}
       />
     </div>
   );

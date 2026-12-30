@@ -2,43 +2,30 @@ import { ProviderId } from '../../core/domain/types';
 import { IAIService } from '../../core/ports/IAIService';
 import { GoogleAIAdapter } from '../adapters/google-ai/GoogleAIAdapter';
 import { AnthropicAdapter } from '../adapters/anthropic/AnthropicAdapter';
-import { OpenRouterAdapter } from '../adapters/openrouter/OpenRouterAdapter';
+import { OpenAICompatibleAdapter } from '../adapters/openai-compatible/OpenAICompatibleAdapter';
 
-export interface AIServiceFactoryConfig {
-  geminiApiKey?: string;
-  anthropicApiKey?: string;
-  openrouterApiKey?: string;
+const OPENROUTER_URL = 'https://openrouter.ai/api/v1';
+
+export interface AIServiceConfig {
+  apiKey?: string;
+  /** Used only by the openai-compatible provider. */
+  baseUrl?: string;
 }
 
-/**
- * Shell-only composition root for AI providers. The Core orchestrator never
- * sees env vars or SDK clients — it receives the assembled Map.
- *
- * Adapters whose credentials are absent are silently omitted; the router's
- * `enabledProviders` policy should mirror the Map's keyset.
- */
-export function buildAIServiceRegistry(config: AIServiceFactoryConfig): Map<ProviderId, IAIService> {
-  const registry = new Map<ProviderId, IAIService>();
-
-  if (config.geminiApiKey) {
-    registry.set('google', new GoogleAIAdapter(config.geminiApiKey));
+export function createAIService(provider: ProviderId, { apiKey = '', baseUrl = '' }: AIServiceConfig): IAIService {
+  switch (provider) {
+    case 'google':
+      return new GoogleAIAdapter(apiKey);
+    case 'anthropic':
+      return new AnthropicAdapter(apiKey);
+    case 'openrouter':
+      return new OpenAICompatibleAdapter({
+        provider,
+        baseUrl: OPENROUTER_URL,
+        apiKey,
+        headers: { 'X-Title': 'Bx-DevOps-Review-Harness' },
+      });
+    case 'openai-compatible':
+      return new OpenAICompatibleAdapter({ provider, baseUrl, apiKey });
   }
-  if (config.anthropicApiKey) {
-    registry.set('anthropic', new AnthropicAdapter(config.anthropicApiKey));
-  }
-  if (config.openrouterApiKey) {
-    registry.set('openrouter', new OpenRouterAdapter(config.openrouterApiKey));
-  }
-
-  if (registry.size === 0) {
-    throw new Error(
-      'AIServiceFactory: no provider credentials configured. Set at least one of GEMINI_API_KEY, ANTHROPIC_API_KEY, OPENROUTER_API_KEY.'
-    );
-  }
-
-  return registry;
-}
-
-export function enabledProviderIds(registry: Map<ProviderId, IAIService>): ProviderId[] {
-  return Array.from(registry.keys());
 }

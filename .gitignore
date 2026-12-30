@@ -5,4 +5,10 @@ coverage/
 .DS_Store
 *.log
 .env*
-!.env.example
+
+# Local agent settings
+.agents/
+.claude/
+.codex/
+AGENTS.md
+CLAUDE.md

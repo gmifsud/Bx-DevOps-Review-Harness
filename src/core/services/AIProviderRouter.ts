@@ -1,8 +1,10 @@
-import { ProviderId, ProviderTier, RoutingDecision, ComplexityScore } from '../domain/types';
+import { PROVIDER_IDS, ProviderId, ProviderTier, RoutingDecision, ComplexityScore } from '../domain/types';
+import { ConfigError } from '../domain/errors';
 
 /**
  * Pure routing decision: tier (from classifier) + per-tier policy → concrete provider/model.
- * The engineer's manual override always wins. The router never performs I/O.
+ * The engineer's manual override always wins. The router never performs I/O
+ * and never switches provider: a choice that is not set up is an error.
  */
 export interface ProviderPolicy {
   /** Default model per tier when no override is supplied. */
@@ -31,48 +33,19 @@ export function route(
   policy: ProviderPolicy = DEFAULT_POLICY,
   override?: RoutingOverride
 ): RoutingDecision {
-  // Explicit pin wins.
-  if (override?.pin) {
-    return {
-      provider: override.pin.provider,
-      model: override.pin.model,
-      tier: override.tier ?? score.tier,
-      routingReason: `pinned by engineer override: ${override.pin.provider}/${override.pin.model}`,
-    };
-  }
-
+  const enabled = new Set<ProviderId>(policy.enabledProviders ?? PROVIDER_IDS);
   const tier: ProviderTier = override?.tier ?? score.tier;
-  const candidate = policy.models[tier];
+  const choice = override?.pin ?? policy.models[tier];
 
-  // If the chosen provider is not enabled, fall back to whichever tier model is enabled,
-  // preferring the same tier first then descending in capability.
-  const enabled = new Set<ProviderId>(policy.enabledProviders ?? ['google', 'anthropic', 'openrouter']);
-
-  if (enabled.has(candidate.provider)) {
-    const reason = override?.tier
-      ? `tier override → ${tier}; ${score.rationale}`
-      : `auto tier ${tier}: ${score.rationale}`;
-    return {
-      provider: candidate.provider,
-      model: candidate.model,
-      tier,
-      routingReason: reason,
-    };
+  if (!enabled.has(choice.provider)) {
+    throw new ConfigError(
+      `${choice.provider}/${choice.model} is not set up. Add its details in Settings or choose another model.`
+    );
   }
 
-  // Fallback: walk down the tier ladder picking the first enabled provider.
-  const ladder: ProviderTier[] = ['HIGH', 'MEDIUM', 'LOW'];
-  for (const t of ladder) {
-    const c = policy.models[t];
-    if (enabled.has(c.provider)) {
-      return {
-        provider: c.provider,
-        model: c.model,
-        tier: t,
-        routingReason: `requested ${tier} unavailable; fell back to enabled tier ${t}`,
-      };
-    }
-  }
+  let routingReason = `auto tier ${tier}: ${score.rationale}`;
+  if (override?.pin) routingReason = `pinned by engineer override: ${choice.provider}/${choice.model}`;
+  else if (override?.tier) routingReason = `tier override → ${tier}; ${score.rationale}`;
 
-  throw new Error('AIProviderRouter: no enabled provider available in policy.');
+  return { provider: choice.provider, model: choice.model, tier, routingReason };
 }

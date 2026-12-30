@@ -1,171 +1,138 @@
-import { app, BrowserWindow, ipcMain } from 'electron';
+import { app, BrowserWindow, ipcMain, safeStorage } from 'electron';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
-import * as dotenv from 'dotenv';
 
 import { AzureDevOpsAdapter } from './src/shell/adapters/azure-devops/AzureDevOpsAdapter';
-import { buildAIServiceRegistry, enabledProviderIds } from './src/shell/composition/AIServiceFactory';
+import { AzureDevOpsProjects } from './src/shell/adapters/azure-devops/AzureDevOpsProjects';
+import { TokenSignIn } from './src/shell/adapters/azure-devops/signIn';
+import { createAIService } from './src/shell/composition/AIServiceFactory';
+import { BxRuntime } from './src/shell/composition/BxRuntime';
+import { windowTarget } from './src/shell/composition/windowTarget';
+import { BxApi, CHANNELS, PULL_REQUEST_WRITES_ENABLED } from './src/shell/ipc/bxApi';
+import { Encryptor, SecretStore } from './src/shell/settings/SecretStore';
+import { SettingsStore } from './src/shell/settings/SettingsStore';
 
-import { ReviewOrchestrator } from './src/core/use-cases/ReviewOrchestrator';
-import { ApplyFixUseCase } from './src/core/use-cases/ApplyFixUseCase';
-import { ApplyFixBatchUseCase } from './src/core/use-cases/ApplyFixBatchUseCase';
-import { CompletePullRequestUseCase } from './src/core/use-cases/CompletePullRequestUseCase';
+import { ConfigError } from './src/core/domain/errors';
 import { FixPatcher } from './src/core/services/FixPatcher';
-import { DEFAULT_POLICY } from './src/core/services/AIProviderRouter';
+import { redactSecrets } from './src/core/services/redactSecrets';
+import { ApplyFixBatchUseCase } from './src/core/use-cases/ApplyFixBatchUseCase';
+import { ApplyFixUseCase } from './src/core/use-cases/ApplyFixUseCase';
+import { CompletePullRequestUseCase } from './src/core/use-cases/CompletePullRequestUseCase';
 
-import {
-  FileDiff,
-  SuggestedFix,
-  CompletionOptions,
-  MergeConfirmation,
-  ProviderId,
-} from './src/core/domain/types';
-import { ReviewerVote } from './src/core/ports/IPullRequestProvider';
+const bundleDir = path.dirname(fileURLToPath(import.meta.url));
 
-dotenv.config();
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const systemEncryption: Encryptor = {
+  isAvailable: () =>
+    safeStorage.isEncryptionAvailable() &&
+    // On Linux without a keyring, Electron falls back to a fixed password, which protects nothing.
+    (process.platform !== 'linux' || safeStorage.getSelectedStorageBackend() !== 'basic_text'),
+  encrypt: (plain) => safeStorage.encryptString(plain),
+  decrypt: (data) => safeStorage.decryptString(data),
+};
 
 function createWindow() {
   const win = new BrowserWindow({
     width: 1200,
     height: 800,
     webPreferences: {
-      preload: path.join(__dirname, 'preload.cjs'),
+      preload: path.join(bundleDir, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
 
-  const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
-  if (isDev) win.loadURL('http://localhost:5173');
-  else win.loadFile(path.join(__dirname, 'dist/index.html'));
+  // The page can reach the main process, so no other page may take its place.
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (event) => event.preventDefault());
+
+  const target = windowTarget({ isPackaged: app.isPackaged, devServerUrl: process.env.BX_DEV_SERVER_URL, bundleDir });
+  if ('url' in target) win.loadURL(target.url);
+  else win.loadFile(target.file);
+}
+
+function registerHandlers(runtime: BxRuntime) {
+  const safeMessage = (e: unknown) => redactSecrets(e instanceof Error ? e.message : String(e), runtime.secretsToHide());
+
+  /** Every failure passes through here, so no secret can reach the screen or the console in an error. */
+  function handle<K extends keyof BxApi>(
+    call: K,
+    action: (...args: Parameters<BxApi[K]>) => Awaited<ReturnType<BxApi[K]>> | ReturnType<BxApi[K]>
+  ) {
+    ipcMain.handle(CHANNELS[call], async (_event, ...args) => {
+      try {
+        return await action(...(args as Parameters<BxApi[K]>));
+      } catch (e) {
+        const safe = new Error(safeMessage(e));
+        safe.stack = undefined;
+        throw safe;
+      }
+    });
+  }
+
+  const requireWrites = () => {
+    if (!PULL_REQUEST_WRITES_ENABLED) {
+      throw new ConfigError('Changing pull requests from Bx is turned off until its merge and fix defects are repaired.');
+    }
+  };
+
+  /* ----- Settings ----- */
+  handle('getSettings', () => runtime.view());
+  handle('saveConnection', (input) => (runtime.saveConnection(input), runtime.view()));
+  handle('saveProvider', (input) => (runtime.saveProvider(input), runtime.view()));
+  handle('removeSecret', (key) => (runtime.removeSecret(key), runtime.view()));
+  handle('chooseProject', (project) => (runtime.chooseProject(project), runtime.view()));
+  handle('chooseModel', (choice) => (runtime.chooseModel(choice), runtime.view()));
+  handle('allowReviews', () => (runtime.allowReviews(), runtime.view()));
+  handle('listProjects', () => runtime.listProjects());
+  handle('listModels', (provider) => runtime.listModels(provider));
+  handle('testModel', (choice) => runtime.testModel(choice));
+
+  /* ----- Pull requests: reading ----- */
+  handle('getPullRequests', () => runtime.pullRequests().getActivePullRequests());
+  handle('getDiffs', (repoId, prId) => runtime.pullRequests().getPullRequestDiffs(repoId, prId));
+  handle('getPrPolicies', (repoId, prId) => runtime.pullRequests().getPullRequestPolicyStatus(repoId, prId));
+  handle('generateAIReview', (repoId, branchName, diffs) => runtime.review(repoId, branchName, diffs));
+  handle('dryRunFix', async (repoId, sourceBranch, filePath, searchBlock, replaceBlock) => {
+    try {
+      const file = await runtime.pullRequests().getFileContent(repoId, filePath, sourceBranch);
+      return new FixPatcher().dryRun({ filePath, searchBlock, replaceBlock, commitMessage: '' }, file.content);
+    } catch (e) {
+      return { tier: 'T3_Reject', reason: safeMessage(e) };
+    }
+  });
+
+  /* ----- Pull requests: writing ----- */
+  handle('applyFix', (repoId, sourceBranch, filePath, searchBlock, replaceBlock, commitMessage, id) => {
+    requireWrites();
+    const fix = { id, filePath, searchBlock, replaceBlock, commitMessage };
+    return new ApplyFixUseCase(runtime.pullRequests()).execute(repoId, sourceBranch, fix);
+  });
+  handle('applyFixBatch', (repoId, sourceBranch, fixes) => {
+    requireWrites();
+    return new ApplyFixBatchUseCase(runtime.pullRequests()).execute(repoId, sourceBranch, fixes);
+  });
+  handle('votePr', (repoId, prId, vote) => {
+    requireWrites();
+    return runtime.pullRequests().setReviewerVote(repoId, prId, vote);
+  });
+  handle('completePr', (repoId, prId, prTitle, options, confirmation) => {
+    requireWrites();
+    return new CompletePullRequestUseCase(runtime.pullRequests()).execute({ repoId, prId, prTitle, options, confirmation });
+  });
 }
 
 app.whenReady().then(() => {
-  /* ----- Configuration ----- */
-  const orgUrl = process.env.AZURE_DEVOPS_ORG_URL || '';
-  const project = process.env.AZURE_DEVOPS_PROJECT || '';
-  const pat = process.env.AZURE_DEVOPS_PAT || '';
-
-  const azureDevOpsAdapter = new AzureDevOpsAdapter(orgUrl, project, pat);
-
-  const aiRegistry = buildAIServiceRegistry({
-    geminiApiKey: process.env.GEMINI_API_KEY || undefined,
-    anthropicApiKey: process.env.ANTHROPIC_API_KEY || undefined,
-    openrouterApiKey: process.env.OPENROUTER_API_KEY || undefined,
-  });
-  const enabled = enabledProviderIds(aiRegistry);
-  // eslint-disable-next-line no-console
-  console.log(`[AI Registry] enabled providers: ${enabled.join(', ')}`);
-
-  const routerPolicy = { ...DEFAULT_POLICY, enabledProviders: enabled };
-
-  const reviewOrchestrator = new ReviewOrchestrator(azureDevOpsAdapter, aiRegistry);
-  const applyFixUseCase = new ApplyFixUseCase(azureDevOpsAdapter);
-  const applyFixBatchUseCase = new ApplyFixBatchUseCase(azureDevOpsAdapter);
-  const completePRUseCase = new CompletePullRequestUseCase(azureDevOpsAdapter);
-  const fixPatcher = new FixPatcher();
-
-  /* ----- IPC: reads ----- */
-
-  ipcMain.handle('get-pull-requests', async () => azureDevOpsAdapter.getActivePullRequests());
-
-  ipcMain.handle('get-diffs', async (_evt, repoId: string, prId: number) =>
-    azureDevOpsAdapter.getPullRequestDiffs(repoId, prId)
+  const dataDir = app.getPath('userData');
+  registerHandlers(
+    new BxRuntime({
+      settings: new SettingsStore(path.join(dataDir, 'settings.json')),
+      secrets: new SecretStore(path.join(dataDir, 'secrets.json'), systemEncryption),
+      createPullRequestProvider: (orgUrl, project, token) => new AzureDevOpsAdapter(orgUrl, project, new TokenSignIn(token)),
+      createProjectProvider: (orgUrl, token) => AzureDevOpsProjects.connectedTo(orgUrl, new TokenSignIn(token)),
+      createAIService,
+    })
   );
-
-  ipcMain.handle('get-pr-policies', async (_evt, repoId: string, prId: number) =>
-    azureDevOpsAdapter.getPullRequestPolicyStatus(repoId, prId)
-  );
-
-  ipcMain.handle('get-enabled-providers', async () => enabled);
-
-  /* ----- IPC: AI review ----- */
-
-  ipcMain.handle(
-    'generate-ai-review',
-    async (
-      _evt,
-      repoId: string,
-      branchName: string,
-      diffs: FileDiff[],
-      override?: { tier?: 'LOW' | 'MEDIUM' | 'HIGH'; pin?: { provider: ProviderId; model: string } }
-    ) => reviewOrchestrator.orchestrateReview(repoId, branchName, diffs, { policy: routerPolicy, override })
-  );
-
-  /* ----- IPC: fix application ----- */
-
-  ipcMain.handle(
-    'apply-fix',
-    async (
-      _evt,
-      repoId: string,
-      sourceBranch: string,
-      filePath: string,
-      searchBlock: string,
-      replaceBlock: string,
-      commitMessage: string,
-      fixId?: string
-    ) =>
-      applyFixUseCase.execute(repoId, sourceBranch, {
-        id: fixId,
-        filePath,
-        searchBlock,
-        replaceBlock,
-        commitMessage,
-      })
-  );
-
-  ipcMain.handle('apply-fix-batch', async (_evt, repoId: string, sourceBranch: string, fixes: SuggestedFix[]) =>
-    applyFixBatchUseCase.execute(repoId, sourceBranch, fixes)
-  );
-
-  ipcMain.handle(
-    'dry-run-fix',
-    async (
-      _evt,
-      repoId: string,
-      sourceBranch: string,
-      filePath: string,
-      searchBlock: string,
-      replaceBlock: string
-    ) => {
-      try {
-        const env = await azureDevOpsAdapter.getFileContent(repoId, filePath, sourceBranch);
-        return fixPatcher.dryRun({ filePath, searchBlock, replaceBlock, commitMessage: '' }, env.content);
-      } catch (e: any) {
-        return { tier: 'T3_Reject', reason: e?.message ?? 'Failed to fetch file context for dry run' };
-      }
-    }
-  );
-
-  /* ----- IPC: merge workflow ----- */
-
-  ipcMain.handle('vote-pr', async (_evt, repoId: string, prId: number, vote: ReviewerVote) =>
-    azureDevOpsAdapter.setReviewerVote(repoId, prId, vote)
-  );
-
-  ipcMain.handle(
-    'complete-pr',
-    async (
-      _evt,
-      repoId: string,
-      prId: number,
-      prTitle: string,
-      options: CompletionOptions,
-      confirmation: MergeConfirmation
-    ) =>
-      completePRUseCase.execute({
-        repoId,
-        prId,
-        prTitle,
-        options,
-        confirmation,
-      })
-  );
-
   createWindow();
 
   app.on('activate', () => {

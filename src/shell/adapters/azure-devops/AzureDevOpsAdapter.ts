@@ -1,12 +1,12 @@
 import * as azdev from 'azure-devops-node-api';
-import * as GitApi from 'azure-devops-node-api/GitApi';
+import * as GitApi from 'azure-devops-node-api/GitApi.js';
 import {
   GitPullRequestSearchCriteria,
   PullRequestStatus,
   GitPush,
   GitPullRequestCompletionOptions,
   GitPullRequestMergeStrategy,
-} from 'azure-devops-node-api/interfaces/GitInterfaces';
+} from 'azure-devops-node-api/interfaces/GitInterfaces.js';
 import { IPullRequestProvider, FileCommitDetails, ReviewerVote } from '../../../core/ports/IPullRequestProvider';
 import {
   PullRequest,
@@ -18,6 +18,7 @@ import {
   PolicyEvaluationStatus,
 } from '../../../core/domain/types';
 import { ConfigError, NetworkError } from '../../../core/domain/errors';
+import { AzureDevOpsSignIn, connect, isSignInRefusal, signInRefused } from './signIn';
 import * as diff from 'diff';
 
 const ADO_POLICY_STATUS: Record<number, PolicyEvaluationStatus> = {
@@ -36,17 +37,13 @@ export class AzureDevOpsAdapter implements IPullRequestProvider {
   constructor(
     private orgUrl: string,
     private project: string,
-    private pat: string,
+    private signIn: AzureDevOpsSignIn,
     private maxFilesPerReview?: number
   ) {}
 
   private async getConnection(): Promise<azdev.WebApi> {
     if (this.connection) return this.connection;
-    if (!this.orgUrl || !this.pat) {
-      throw new ConfigError('Missing AZURE_DEVOPS_ORG_URL or AZURE_DEVOPS_PAT.');
-    }
-    const authHandler = azdev.getPersonalAccessTokenHandler(this.pat);
-    this.connection = new azdev.WebApi(this.orgUrl, authHandler);
+    this.connection = await connect(this.orgUrl, this.signIn);
     return this.connection;
   }
 
@@ -57,12 +54,14 @@ export class AzureDevOpsAdapter implements IPullRequestProvider {
       this.gitApi = await conn.getGitApi();
       return this.gitApi;
     } catch (e: any) {
+      if (e instanceof ConfigError) throw e;
+      if (isSignInRefusal(e)) throw signInRefused();
       throw new NetworkError(`Failed to connect to Azure DevOps: ${e.message}`);
     }
   }
 
   private ensureProject(): void {
-    if (!this.project) throw new ConfigError('Missing AZURE_DEVOPS_PROJECT.');
+    if (!this.project) throw new ConfigError('Choose a project first.');
   }
 
   /* ---------- Reads ---------- */
@@ -74,6 +73,7 @@ export class AzureDevOpsAdapter implements IPullRequestProvider {
     const searchCriteria: GitPullRequestSearchCriteria = { status: PullRequestStatus.Active };
     try {
       const pullRequests = await api.getPullRequestsByProject(this.project, searchCriteria);
+      if (!pullRequests) throw signInRefused();
       return pullRequests.map((pr) => ({
         id: pr.pullRequestId!,
         title: pr.title || 'Untitled',
@@ -85,6 +85,8 @@ export class AzureDevOpsAdapter implements IPullRequestProvider {
         status: 'active',
       }));
     } catch (e: any) {
+      if (e instanceof NetworkError) throw e;
+      if (isSignInRefusal(e)) throw signInRefused();
       throw new NetworkError(`Failed to fetch pull requests: ${e.message}`);
     }
   }
