@@ -1,20 +1,33 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
-</div>
+# Bx
 
-# Run and deploy your AI Studio app
+A desktop app for working with Azure DevOps, meant to replace its website for daily work. AI reviews run on a model you choose.
 
-This contains everything you need to run your app locally.
+**Today** Bx can read the active pull requests of a project and send one to a model for review. Known limit: edited files are shown as deletions, so don't rely on reviews yet. Voting, applying fixes and merging are turned off.
 
-View your app in AI Studio: https://ai.studio/apps/89da0cb0-ce2a-47e8-bd86-b156dd43acfe
+## Start
 
-## Run Locally
+Needs Node.js 22.12 or later.
 
-**Prerequisites:**  Node.js
+```sh
+npm ci
+npm start
+```
 
+Settings opens on first start. You need:
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+- your organisation address, such as `https://dev.azure.com/your-organisation`
+- a personal access token for that organisation, with read access to Code and to Project and Team
+- a key for Anthropic, Google AI or OpenRouter, or the address of an OpenAI-compatible server such as Ollama or LM Studio
+
+Tokens and keys are encrypted by the operating system and stay in the app's main process. Bx does not read `.env` files.
+
+## Develop
+
+| Command | What it does |
+|---|---|
+| `npm run dev` | Opens Bx with live reload |
+| `npm test` | Runs the tests |
+| `npm run lint` | Checks types and style |
+| `npm run build` | Builds into `dist` |
+
+`src/core` holds the rules and has no knowledge of Azure DevOps, AI providers or the screen. `src/shell` holds the adapters, settings and screen. `main.ts` connects them.
